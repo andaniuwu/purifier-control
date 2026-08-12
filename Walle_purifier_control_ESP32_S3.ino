@@ -27,17 +27,16 @@ ARCHITECTURE:
   - Protocol: Request/Response with acknowledgment
 
 MONITORING CAPABILITIES:
-  1. Dual-mode Current Monitoring: AC (RMS) or DC (average) via ACS712T-5A (4 channels)
+  1. Dual-mode Current Monitoring: AC (RMS) or DC (average) via ACS712T-5A (2 channels)
   2. AC Voltage monitoring (ZMPT101B) for mains presence detection and RMS voltage
-  3. Multi-sensor support (4 current channels per node)
-  4. Automatic measurements reporting on request with scaled 8-bit values
+  3. Automatic measurements reporting on request with scaled 8-bit values
 
 HARDWARE COMPONENTS:
   - ESP32-S3 WROOM DevKit microcontroller
   - SX1278 LoRa module (433MHz)
-  - 4x ACS712T-5A Hall-effect current sensors with 1:2 voltage divisor (5.4V → 2.7V → 1.35V nominal)
+  - 2x ACS712T-5A Hall-effect current sensors (GPIO4 and GPIO6)
   - AC voltage monitor (ZMPT101B with RMS conditioning)
-  - Power supply (5.4V external for sensors, 5V/USB for ESP32, 3.3V for LoRa)
+  - Power supply (5V external for sensors, 5V/USB for ESP32, 3.3V for LoRa)
   - Industrial-grade enclosure
 
 COMMUNICATION PROTOCOL:
@@ -49,7 +48,7 @@ COMMUNICATION PROTOCOL:
     - REQ_CODE: 0x01 (read sensor data)
 
   Response Packet (from ESP32):
-    [NET_ID | MSG_RESP | DEVICE_ID | SEQ_LO | SEQ_HI | AC_V_SCALED | CURR1_SCALED | CURR2_SCALED | CURR3_SCALED | CURR4_SCALED]
+    [NET_ID | MSG_RESP | DEVICE_ID | SEQ_LO | SEQ_HI | AC_V_SCALED | CURR1_SCALED | CURR2_SCALED]
     - NET_ID: Echo network ID (0xA5)
     - MSG_RESP: Message type = 0x90 (response)
     - DEVICE_ID: 1-255 (sender device ID)
@@ -57,11 +56,9 @@ COMMUNICATION PROTOCOL:
     - AC_V_SCALED: AC voltage scaled 0-255 (maps 0.0-130.0 V RMS)
     - CURR1_SCALED: Current 1 scaled 0-255 (maps 0-2550 mA or 0-2.55A)
     - CURR2_SCALED: Current 2 scaled 0-255 (maps 0-2550 mA or 0-2.55A)
-    - CURR3_SCALED: Current 3 scaled 0-255 (maps 0-2550 mA or 0-2.55A)
-    - CURR4_SCALED: Current 4 scaled 0-255 (maps 0-2550 mA or 0-2.55A)
 
 STATUS INFORMATION:
-  Measurements are scaled to 8-bit values to fit in the 10-byte packet:
+  Measurements are scaled to 8-bit values to fit in the 8-byte packet:
   - Voltage: 0-255 represents 0-130V RMS with resolution 0.51 V/step
   - Current: 0-255 represents 0-2550 mA (0-2.55A) with resolution 10 mA/step
   - Coordinator can reconstruct original values from scaled values
@@ -160,9 +157,7 @@ ADJUSTMENTS PER INSTALLATION:
 // ---- ADC Sensor Pins (ESP32-S3 ADC1 channels) ----
 // Valid ADC1 pins on ESP32-S3: GPIO0-8, GPIO14-15
 #define CURRENT_SENSOR1 4     // GPIO4 (ADC1_CH3) - ACS712T-5A Channel 1
-#define CURRENT_SENSOR2 5     // GPIO5 (ADC1_CH4) - ACS712T-5A Channel 2
-#define CURRENT_SENSOR3 6     // GPIO6 (ADC1_CH5) - ACS712T-5A Channel 3
-#define CURRENT_SENSOR4 7     // GPIO7 (ADC1_CH6) - ACS712T-5A Channel 4
+#define CURRENT_SENSOR2 6     // GPIO6 (ADC1_CH5) - ACS712T-5A Channel 2 (was sensor 3)
 #define AC_POWER_PIN    15    // GPIO15 (ADC1_CH14) - AC voltage detector (ZMPT101B)
 
 // ---- LoRa Module Pins (SX1278/RFM95) ----
@@ -215,8 +210,8 @@ ADJUSTMENTS PER INSTALLATION:
 //   The LWLP5000 chip uses I2C address 0x00 (confirmed in DFRobot official example).
 //   This is an unusually low address – do NOT confuse it with the I2C general-call
 //   address (also 0x00 in some specs).  The DFRobot_LWLP library handles it correctly.
-#define I2C_SDA_PIN          9     // GPIO9  – Wire SDA (OLED + pressure sensor)
-#define I2C_SCL_PIN          8     // GPIO8  – Wire SCL (OLED + pressure sensor)
+#define I2C_SDA_PIN          8     // GPIO8  – Wire SDA (OLED + pressure sensor)
+#define I2C_SCL_PIN          9     // GPIO9  – Wire SCL (OLED + pressure sensor)
 #define OLED_I2C_ADDR        0x3C  // SSD1306 7-bit address  (datasheet shows 0x78 = 8-bit)
 #define PRESSURE_I2C_ADDR    0x00  // SEN0343 LWLP5000 7-bit address (fixed, per DFRobot)
 
@@ -251,6 +246,10 @@ ADJUSTMENTS PER INSTALLATION:
 #define NEOPIXEL_PIN    48    // GPIO48 for WS2812 addressable RGB LED
 #define NEOPIXEL_COUNT  1     // Single LED on most DevKits
 Adafruit_NeoPixel neopixel(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
+
+// Temporary test mode: keep only the OLED active and force the purifier OK screen.
+// Set to 0 when you want to restore the normal full behavior.
+#define OLED_ONLY_MODE 0
 
 // Color constants (GRB format for WS2812)
 #define COLOR_OFF       neopixel.Color(0, 0, 0)
@@ -353,18 +352,51 @@ Adafruit_SSD1306 display(128, 64, &Wire, -1);
 //   - Always use measured offset value for accurate zero-current reference
 //   - With 4.96V supply and divisor, safe ADC range: ~0.8V to 2.3V (well within 3.3V max)
 //   - Maximum measurable current: 5A → voltage swing: ±462.5mV from offset
-//   - CALIBRATION: Offset varies with supply voltage
-//     * 5.4V supply → 1.55V offset (old calibration)
-//     * 4.96V supply → 1.245V offset (average of measured values)
-//       Measured values: S1=1.254V, S2=1.256V, S3=1.229V, S4=1.263V (avg=1.245V)
-//   - SOFTWARE CORRECTION: After RMS calculation, subtract 40mA baseline offset
-//     This compensates for residual readings (30-50mA observed with no load)
-//     caused by ADC noise, sensor variation, and signal conditioning artifacts.
-const float ACS712_DC_OFFSET_V = 1.245f;       // DC offset voltage with divisor (CALIBRATED at 4.96V supply)
-const float ACS712_SENSITIVITY_mVpA = 92.5f;   // Sensitivity in mV/A (185mV/A ÷ 2 from divisor)
+//   - CALIBRATION: Offset varies per channel (MEASURED WITHOUT LOAD)
+//     * Channel 1 (S1): 2.514V (measured)
+//     * Channel 2 (S2): 2.508V (measured)
+//   - AC Coupling: Small voltage swing (~2mV) during load indicates sensor is detecting signal
+//   - Zero-clamping: Values < 1mA are clamped to 0A to eliminate noise
+const float ACS712_DC_OFFSET_CH1 = 2.514f;     // DC offset voltage Channel 1 (MEASURED)
+const float ACS712_DC_OFFSET_CH2 = 2.508f;     // DC offset voltage Channel 2 (MEASURED)
+//const float ACS712_SENSITIVITY_mVpA = 92.5f;   // Sensitivity in mV/A (185mV/A ÷ 2 from divisor)
+const float ACS712_SENSITIVITY_mVpA = 185.0f;   // Sensitivity in mV/A (185mV/A ÷ 2 from divisor)
 const float ACS712_SENSITIVITY_VpA = ACS712_SENSITIVITY_mVpA / 1000.0f;  // Convert to V/A
 const float ACS712_MAX_CURRENT_A = 5.0f;       // Maximum measurable current (5A)
 const float ACS712_BASELINE_CORRECTION_A = 0.000f;  // Zero-calibration baseline (no global current trim)
+
+#define CURRENT_FLOOR_A 0.050f   // Noise floor: readings < 50mA clamp to 0A (prevents false positives)
+
+// CURRENT MEASUREMENT MODE: Choose between AC and DC measurement
+// Set to true for AC measurement (RMS), false for DC measurement (average)
+#define CURRENT_MEASUREMENT_AC true
+
+// Per-channel current gain trim (fine calibration).
+// S3 is boosted based on observed stable delta in serial logs.
+//
+// QUICK CURRENT CALIBRATION GUIDE (S1/S3):
+//   Use the serial line:
+//     [CAL S1-S3] S1=...mA | S3=...mA | DELTA=...mA
+//
+//   A) Match absolute value to multimeter (same load on both channels):
+//      gain_new = gain_old * (I_real / I_fw)
+//
+//   B) Match channels to each other (reduce DELTA):
+//      If S3 < S1 consistently -> increase CURRENT_GAIN_CH3
+//      If S3 > S1 consistently -> decrease CURRENT_GAIN_CH3
+//
+// Practical tuning order:
+//   1) First set CH1 to multimeter reference.
+//   2) Then tune CH3 to match CH1.
+//   3) Re-check against multimeter and do one final small correction.
+//
+// Tip:
+//   Tune with averaged values over ~20-60s, not single lines.
+#define CURRENT_GAIN_CH1 0.87f
+#define CURRENT_GAIN_CH2 0.87f
+
+
+
 
 // ZMPT101B Voltage Sensor Calibration Constants
 // =============================================
@@ -399,48 +431,10 @@ const float ACS712_BASELINE_CORRECTION_A = 0.000f;  // Zero-calibration baseline
 //   - After correction: 109 - 7 = 102mV → 102 × 1175 = 119.8V (correct!)
 //   - Without this correction, voltage would read 8V too high (±5.2% error)
 #define ZMPT_OFFSET_mV 7.0f
-#define CURRENT_FLOOR_A 0.0   // Zero-calibration baseline (no noise floor clamp)
-
-// Enable/disable multi-sensor reading: true = CURR1 only, false = all 4 sensors
-#define USE_ONLY_SENSOR1 false
-
-// Production wiring mode: only sensors 1 and 3 are active.
-// Sensors 2 and 4 are physically mounted but intentionally unused.
-#define USE_SENSORS_1_AND_3_ONLY true
-
-// CURRENT MEASUREMENT MODE: Choose between AC and DC measurement
-// Set to true for AC measurement (RMS), false for DC measurement (average)
-#define CURRENT_MEASUREMENT_AC true
-
-// Per-channel current gain trim (fine calibration).
-// S3 is boosted based on observed stable delta in serial logs.
-//
-// QUICK CURRENT CALIBRATION GUIDE (S1/S3):
-//   Use the serial line:
-//     [CAL S1-S3] S1=...mA | S3=...mA | DELTA=...mA
-//
-//   A) Match absolute value to multimeter (same load on both channels):
-//      gain_new = gain_old * (I_real / I_fw)
-//
-//   B) Match channels to each other (reduce DELTA):
-//      If S3 < S1 consistently -> increase CURRENT_GAIN_CH3
-//      If S3 > S1 consistently -> decrease CURRENT_GAIN_CH3
-//
-// Practical tuning order:
-//   1) First set CH1 to multimeter reference.
-//   2) Then tune CH3 to match CH1.
-//   3) Re-check against multimeter and do one final small correction.
-//
-// Tip:
-//   Tune with averaged values over ~20-60s, not single lines.
-#define CURRENT_GAIN_CH1 1.000f
-#define CURRENT_GAIN_CH2 1.000f
-#define CURRENT_GAIN_CH3 1.000f
-#define CURRENT_GAIN_CH4 1.000f
 
 // TEST/SIMULATION MODE: Set to true to simulate sensor values for communication testing
 // Set to false to use real sensor readings from ACS712T + ZMPT101B
-#define SIMULATE_MODE true
+#define SIMULATE_MODE false
 
 // FORCE CURRENT TEST: Overrides ADC readings with a fixed value (in Amperes).
 // Useful to verify relay/OLED logic without real sensors.
@@ -450,27 +444,19 @@ const float ACS712_BASELINE_CORRECTION_A = 0.000f;  // Zero-calibration baseline
 // Simulated sensor values – fijos en 400mA para prueba
 float sim_current1_A = 0.400f;
 float sim_current2_A = 0.400f;
-float sim_current3_A = 0.400f;
-float sim_current4_A = 0.400f;
 float sim_voltage_V = 125.0;
 static unsigned long lastSimUpdate = 0;
 
 // Current sensor readings (RMS values in Amperes)
 float current_sensor1_A = 0.0;
 float current_sensor2_A = 0.0;
-float current_sensor3_A = 0.0;
-float current_sensor4_A = 0.0;
 
 // Moving average filter for smoothing (10-sample average)
 #define FILTER_SAMPLES 10
 float filter_curr1[FILTER_SAMPLES] = {0};
 float filter_curr2[FILTER_SAMPLES] = {0};
-float filter_curr3[FILTER_SAMPLES] = {0};
-float filter_curr4[FILTER_SAMPLES] = {0};
 uint8_t filter_index1 = 0;
 uint8_t filter_index2 = 0;
-uint8_t filter_index3 = 0;
-uint8_t filter_index4 = 0;
 
 // DEBUG variables for diagnostics
 float debug_raw_adc_avg = 0;
@@ -680,21 +666,9 @@ void setTowerRelayState(TowerState state) {
 }
 
 bool areActiveCurrentsAboveTowerThreshold() {
-  if (current_sensor1_A < TOWER_CURRENT_THRESHOLD_A) {
-    return false;
-  }
-
-  if (USE_ONLY_SENSOR1) {
-    return true;
-  }
-
-  if (USE_SENSORS_1_AND_3_ONLY) {
-    return current_sensor3_A >= TOWER_CURRENT_THRESHOLD_A;
-  }
-
-  return (current_sensor2_A >= TOWER_CURRENT_THRESHOLD_A) &&
-         (current_sensor3_A >= TOWER_CURRENT_THRESHOLD_A) &&
-         (current_sensor4_A >= TOWER_CURRENT_THRESHOLD_A);
+  // Check both sensors 1 and 2 (sensor 2 is renamed from sensor 3)
+  return (current_sensor1_A >= TOWER_CURRENT_THRESHOLD_A) &&
+         (current_sensor2_A >= TOWER_CURRENT_THRESHOLD_A);
 }
 
 // ============================================================================
@@ -727,12 +701,20 @@ void setup() {
 
   // Initialize I2C bus and OLED display
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setClock(10000);  // 10 kHz – slower speed to improve EMI robustness
   if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
     Serial.println("WARNING: OLED SSD1306 not found – display disabled");
   } else {
     display.clearDisplay();
     display.display();
   }
+
+#if OLED_ONLY_MODE
+  currentTowerState = TOWER_STATE_GREEN;
+  setTowerRelayState(TOWER_STATE_GREEN);
+  updateOLED();
+  return;
+#endif
 
   // Initialize NeoPixel early (used for error/status indicators)
   neopixel.begin();
@@ -751,8 +733,6 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(CURRENT_SENSOR1, ADC_11db);
   analogSetPinAttenuation(CURRENT_SENSOR2, ADC_11db);
-  analogSetPinAttenuation(CURRENT_SENSOR3, ADC_11db);
-  analogSetPinAttenuation(CURRENT_SENSOR4, ADC_11db);
   analogSetPinAttenuation(AC_POWER_PIN, ADC_11db);
   
   // Print startup banner
@@ -962,6 +942,14 @@ float calculateSingleRMS(uint8_t pin, uint16_t samples, int &min_mV, int &max_mV
  * TIMING:
  *   ~200 samples = ~20-30ms total
  */
+
+// Helper function to get correct offset for each channel
+float getACS712Offset(uint8_t pin) {
+  if (pin == CURRENT_SENSOR1) return ACS712_DC_OFFSET_CH1;
+  if (pin == CURRENT_SENSOR2) return ACS712_DC_OFFSET_CH2;
+  return ACS712_DC_OFFSET_CH1;  // Default to CH1
+}
+
 float readDC_and_convertToCurrent(uint8_t pin, uint16_t samples = ADC_SAMPLES) {
   float sum_mV = 0.0f;
   int min_mV = 4095;
@@ -980,7 +968,7 @@ float readDC_and_convertToCurrent(uint8_t pin, uint16_t samples = ADC_SAMPLES) {
 
   // Calculate average DC voltage
   float mean_mV = sum_mV / (float)samples;
-  float voltage_diff_mV = mean_mV - (ACS712_DC_OFFSET_V * 1000.0f);  // Subtract offset
+  float voltage_diff_mV = mean_mV - (getACS712Offset(pin) * 1000.0f);  // Subtract offset
 
   // Store debug info for CURR1
   if (pin == CURRENT_SENSOR1) {
@@ -997,8 +985,6 @@ float readDC_and_convertToCurrent(uint8_t pin, uint16_t samples = ADC_SAMPLES) {
   // Apply per-channel gain trim for calibration matching between channels.
   if (pin == CURRENT_SENSOR1) current_A *= CURRENT_GAIN_CH1;
   else if (pin == CURRENT_SENSOR2) current_A *= CURRENT_GAIN_CH2;
-  else if (pin == CURRENT_SENSOR3) current_A *= CURRENT_GAIN_CH3;
-  else if (pin == CURRENT_SENSOR4) current_A *= CURRENT_GAIN_CH4;
 
   // Clamp to valid range (ACS712T rated 0-5A)
   if (current_A < 0.0f) current_A = 0.0f;
@@ -1046,8 +1032,6 @@ float readRMS_and_convertToCurrent(uint8_t pin, uint16_t samples = ADC_SAMPLES, 
     // Apply per-channel gain trim for calibration matching between channels.
     if (pin == CURRENT_SENSOR1) current_A *= CURRENT_GAIN_CH1;
     else if (pin == CURRENT_SENSOR2) current_A *= CURRENT_GAIN_CH2;
-    else if (pin == CURRENT_SENSOR3) current_A *= CURRENT_GAIN_CH3;
-    else if (pin == CURRENT_SENSOR4) current_A *= CURRENT_GAIN_CH4;
     
     // Apply software baseline correction (subtract residual ~40mA)
     current_A -= ACS712_BASELINE_CORRECTION_A;
@@ -1064,7 +1048,7 @@ float readRMS_and_convertToCurrent(uint8_t pin, uint16_t samples = ADC_SAMPLES, 
 
   // Store debug info for CURR1 (using last RMS calculation values for display)
   if (pin == CURRENT_SENSOR1) {
-    debug_raw_adc_avg = ACS712_DC_OFFSET_V * 1000.0f;  // Expected DC offset in mV (1550mV for 5.4V supply)
+    debug_raw_adc_avg = getACS712Offset(pin) * 1000.0f;  // Expected DC offset in mV
     debug_rms_curr1 = current_A_avg * ACS712_SENSITIVITY_mVpA;  // Show equivalent RMS voltage
     debug_min_mV = (float)min_mV_all;
     debug_max_mV = (float)max_mV_all;
@@ -1141,7 +1125,7 @@ float readRMS_and_convertToVoltage(uint8_t pin, uint16_t samples = ADC_SAMPLES) 
 // ============================================================================
 /*
  * Scales high-precision float measurements to 8-bit (0-255) for packet transmission.
- * This allows full measurements to fit in a 10-byte response packet.
+ * This allows full measurements to fit in an 8-byte response packet.
  *
  * Resolution Trade-off:
  *   - Voltage: 0-255 represents 0-130V RMS = 0.51 V/step resolution
@@ -1251,8 +1235,6 @@ void checkLoRaPackets() {
         uint8_t ac_v_scaled = scale_voltage(AC_voltage_tx_V);
         uint8_t curr1_scaled = scale_current(current_sensor1_A * 1000.0);  // Convert A to mA
         uint8_t curr2_scaled = scale_current(current_sensor2_A * 1000.0);
-        uint8_t curr3_scaled = scale_current(current_sensor3_A * 1000.0);
-        uint8_t curr4_scaled = scale_current(current_sensor4_A * 1000.0);
 
         // Espera aleatoria
         delay(random(10, 80));
@@ -1261,7 +1243,7 @@ void checkLoRaPackets() {
         neopixel.setPixelColor(0, COLOR_CYAN);
         neopixel.show();
 
-        // Build and send response (10-byte packet with scaled values)
+        // Build and send response (8-byte packet with scaled values for 2 sensors)
         LoRa.beginPacket();
         LoRa.write(NET_ID);                           // Echo network ID
         LoRa.write(MSG_RESP);                         // Message type: Response (0x90)
@@ -1271,8 +1253,6 @@ void checkLoRaPackets() {
         LoRa.write(ac_v_scaled);                      // Scaled AC voltage (0-255 = 0-130V RMS)
         LoRa.write(curr1_scaled);                     // Scaled current 1 (0-255 = 0-2550 mA)
         LoRa.write(curr2_scaled);                     // Scaled current 2 (0-255 = 0-2550 mA)
-        LoRa.write(curr3_scaled);                     // Scaled current 3 (0-255 = 0-2550 mA)
-        LoRa.write(curr4_scaled);                     // Scaled current 4 (0-255 = 0-2550 mA)
         LoRa.endPacket();
         LoRa.receive(); // Ensure radio returns to RX mode
 
@@ -1281,12 +1261,10 @@ void checkLoRaPackets() {
 
         // Debug output
         Serial.printf("[Device %d] Response sent (Seq=%d): ", TX_ID, seq-1);
-        Serial.printf("AC(avg3s)=%.1fV(%d) AC(inst)=%.1fV CURR1=%.2fA(%d) CURR2=%.2fA(%d) CURR3=%.2fA(%d) CURR4=%.2fA(%d)\n",
+        Serial.printf("AC(avg3s)=%.1fV(%d) AC(inst)=%.1fV CURR1=%.2fA(%d) CURR2=%.2fA(%d)\n",
           AC_voltage_tx_V, ac_v_scaled, AC_voltage_V,
           current_sensor1_A, curr1_scaled,
-          current_sensor2_A, curr2_scaled,
-          current_sensor3_A, curr3_scaled,
-          current_sensor4_A, curr4_scaled);
+          current_sensor2_A, curr2_scaled);
 
         // Fin de envío: verde
         neopixel.setPixelColor(0, COLOR_GREEN);
@@ -1340,13 +1318,10 @@ void checkLoRaPackets() {
  *      - Prevents permanent freeze conditions
  *      - LED turns RED during reset, returns to BLUE after recovery
  *
- * NOTE: USE_ONLY_SENSOR1 Configuration
- *   - When USE_ONLY_SENSOR1 = true: Only CURRENT_SENSOR1 is active
- *   - CURRENT_SENSOR2/3/4 are set to 0.0A and unused
- *   - This saves processing time and ADC reads
- *   - Debug output shows detailed CURR1 data
- *   - Filters for sensors 2-4 are still allocated but inactive
- *   - To use all 4 sensors: Set USE_ONLY_SENSOR1 = false (line 287)
+ * NOTE: 2-Sensor Configuration
+ *   - CURRENT_SENSOR1 on GPIO4 (ADC1_CH3)
+ *   - CURRENT_SENSOR2 on GPIO6 (ADC1_CH5) - formerly sensor 3
+ *   - Dual-sensor mode for UV lamp monitoring
  */
 
 void loop() {
@@ -1447,25 +1422,9 @@ void loop() {
   current_sensor1_A = (CURRENT_MEASUREMENT_AC) ? readRMS_and_convertToCurrent(CURRENT_SENSOR1) : readDC_and_convertToCurrent(CURRENT_SENSOR1);
   checkLoRaPackets();
 
-  if (USE_ONLY_SENSOR1) {
-    current_sensor2_A = 0.0;
-    current_sensor3_A = 0.0;
-    current_sensor4_A = 0.0;
-  } else if (USE_SENSORS_1_AND_3_ONLY) {
-    current_sensor2_A = 0.0;
-    current_sensor3_A = (CURRENT_MEASUREMENT_AC) ? readRMS_and_convertToCurrent(CURRENT_SENSOR3) : readDC_and_convertToCurrent(CURRENT_SENSOR3);
-    checkLoRaPackets();
-    current_sensor4_A = 0.0;
-  } else {
-    current_sensor2_A = (CURRENT_MEASUREMENT_AC) ? readRMS_and_convertToCurrent(CURRENT_SENSOR2) : readDC_and_convertToCurrent(CURRENT_SENSOR2);
-    checkLoRaPackets();
-
-    current_sensor3_A = (CURRENT_MEASUREMENT_AC) ? readRMS_and_convertToCurrent(CURRENT_SENSOR3) : readDC_and_convertToCurrent(CURRENT_SENSOR3);
-    checkLoRaPackets();
-
-    current_sensor4_A = (CURRENT_MEASUREMENT_AC) ? readRMS_and_convertToCurrent(CURRENT_SENSOR4) : readDC_and_convertToCurrent(CURRENT_SENSOR4);
-    checkLoRaPackets();
-  }
+  current_sensor2_A = (CURRENT_MEASUREMENT_AC) ? readRMS_and_convertToCurrent(CURRENT_SENSOR2) : readDC_and_convertToCurrent(CURRENT_SENSOR2);
+  checkLoRaPackets();
+  
   AC_voltage_V = readRMS_and_convertToVoltage(AC_POWER_PIN);
   checkLoRaPackets();
   
@@ -1473,25 +1432,15 @@ void loop() {
   if (SIMULATE_MODE) {
     sim_current1_A = 0.400f;
     sim_current2_A = 0.400f;
-    sim_current3_A = 0.400f;
-    sim_current4_A = 0.400f;
     sim_voltage_V  = 125.0f;
     current_sensor1_A = sim_current1_A;
-    if (!USE_ONLY_SENSOR1 && !USE_SENSORS_1_AND_3_ONLY) {
-      current_sensor2_A = sim_current2_A;
-      current_sensor3_A = sim_current3_A;
-      current_sensor4_A = sim_current4_A;
-    } else if (USE_SENSORS_1_AND_3_ONLY) {
-      current_sensor2_A = 0.0f;
-      current_sensor3_A = sim_current3_A;
-      current_sensor4_A = 0.0f;
-    }
+    current_sensor2_A = sim_current2_A;
     AC_voltage_V = sim_voltage_V;
-    // Simulated debug values (consistent with 1.55V offset and typical AC readings)
-    debug_raw_adc_avg = ACS712_DC_OFFSET_V * 1000.0f;  // 1550mV - current offset
-    debug_rms_curr1 = 25.0;  // Simulated RMS voltage swing (typical for ~0.5A AC)
-    debug_min_mV = 1450.0;   // Min ADC reading in simulation
-    debug_max_mV = 1650.0;   // Max ADC reading in simulation
+    // Simulated debug values
+    debug_raw_adc_avg = ACS712_DC_OFFSET_CH1 * 1000.0f;  // CH1 offset in mV (~2514mV)
+    debug_rms_curr1 = 25.0;  // Simulated RMS voltage swing with load
+    debug_min_mV = 2510.0;   // Min ADC reading in simulation
+    debug_max_mV = 2540.0;   // Max ADC reading in simulation
   }
 
   // Update 3-second voltage average used for LoRa transmission
@@ -1499,26 +1448,16 @@ void loop() {
   
   // Apply moving average filter to smooth readings
   current_sensor1_A = applyMovingAverage(current_sensor1_A, filter_curr1, filter_index1);
-  if (!USE_ONLY_SENSOR1 && !USE_SENSORS_1_AND_3_ONLY) {
-    current_sensor2_A = applyMovingAverage(current_sensor2_A, filter_curr2, filter_index2);
-    current_sensor3_A = applyMovingAverage(current_sensor3_A, filter_curr3, filter_index3);
-    current_sensor4_A = applyMovingAverage(current_sensor4_A, filter_curr4, filter_index4);
-  } else if (USE_SENSORS_1_AND_3_ONLY) {
-    current_sensor3_A = applyMovingAverage(current_sensor3_A, filter_curr3, filter_index3);
-    current_sensor2_A = 0.0;
-    current_sensor4_A = 0.0;
-  }
+  current_sensor2_A = applyMovingAverage(current_sensor2_A, filter_curr2, filter_index2);
   
   // Apply noise floor: clamp weak readings to 0A
   if (current_sensor1_A < CURRENT_FLOOR_A) current_sensor1_A = 0.0;
   if (current_sensor2_A < CURRENT_FLOOR_A) current_sensor2_A = 0.0;
-  if (current_sensor3_A < CURRENT_FLOOR_A) current_sensor3_A = 0.0;
-  if (current_sensor4_A < CURRENT_FLOOR_A) current_sensor4_A = 0.0;
 
 #ifdef FORCE_CURRENT_TEST_A
   // TEST OVERRIDE: replace active-channel readings with fixed value
   current_sensor1_A = FORCE_CURRENT_TEST_A;
-  if (USE_SENSORS_1_AND_3_ONLY) current_sensor3_A = FORCE_CURRENT_TEST_A;
+  current_sensor2_A = FORCE_CURRENT_TEST_A;
 #endif
 
   // Tower control logic:
@@ -1533,13 +1472,11 @@ void loop() {
     currentTowerState = requestedTowerState;
     setTowerRelayState(currentTowerState);
 
-    Serial.printf("[TOWER] State=%s | V=%.1fV | I1=%.0fmA I2=%.0fmA I3=%.0fmA I4=%.0fmA\n",
+    Serial.printf("[TOWER] State=%s | V=%.1fV | I1=%.0fmA I2=%.0fmA\n",
       (currentTowerState == TOWER_STATE_GREEN) ? "GREEN" : "RED",
       AC_voltage_V,
       current_sensor1_A * 1000.0f,
-      current_sensor2_A * 1000.0f,
-      current_sensor3_A * 1000.0f,
-      current_sensor4_A * 1000.0f);
+      current_sensor2_A * 1000.0f);
   }
   
   // Update OLED display once per second
@@ -1555,21 +1492,27 @@ void loop() {
     if (SIMULATE_MODE) {
       Serial.println("*** SIMULATION MODE ACTIVE ***");
     }
-    Serial.printf("Current: CURR1=%.2fA CURR2=%.2fA CURR3=%.2fA CURR4=%.2fA | AC Voltage: %.1fV RMS\n",
-      current_sensor1_A, current_sensor2_A, current_sensor3_A, current_sensor4_A, AC_voltage_tx_V);
+    Serial.printf("Current: CURR1=%.2fA CURR2=%.2fA | AC Voltage: %.1fV RMS\n",
+      current_sensor1_A, current_sensor2_A, AC_voltage_tx_V);
 
-    // Dedicated calibration line for active channels S1 and S3
-    float delta_s1_s3_A = current_sensor1_A - current_sensor3_A;
-    Serial.printf("[CAL S1-S3] S1=%.0fmA | S3=%.0fmA | DELTA=%.0fmA\n",
+    // Dedicated calibration line for active channels S1 and S2
+    float delta_s1_s2_A = current_sensor1_A - current_sensor2_A;
+    Serial.printf("[CAL S1-S2] S1=%.0fmA | S2=%.0fmA | DELTA=%.0fmA\n",
       current_sensor1_A * 1000.0f,
-      current_sensor3_A * 1000.0f,
-      delta_s1_s3_A * 1000.0f);
+      current_sensor2_A * 1000.0f,
+      delta_s1_s2_A * 1000.0f);
     
-    // Detailed debug output (CURR1 only - others available if USE_ONLY_SENSOR1 is disabled)
+    // Detailed debug output (CURR1)
     float vpp_mV = debug_max_mV - debug_min_mV;
     const char* mode_str = (CURRENT_MEASUREMENT_AC) ? "AC(RMS×5)" : "DC(Avg)";
     Serial.printf("[DEBUG CURR1] Offset=%.1fmV Diff=%.2fmV Vpp=%.1fmV min=%.0fmV max=%.0fmV -> %.4fA [%s]\n",
       debug_raw_adc_avg, debug_rms_curr1, vpp_mV, debug_min_mV, debug_max_mV, current_sensor1_A, mode_str);
+    
+    // Quick ADC read for CURR2 to see raw voltage
+    int adc_raw_curr2 = analogRead(CURRENT_SENSOR2);
+    float adc_mV_curr2 = (adc_raw_curr2 * 3300.0f) / 4095.0f;
+    Serial.printf("[DEBUG CURR2] ADC=%d Raw=%.0fmV -> %.4fA\n", adc_raw_curr2, adc_mV_curr2, current_sensor2_A);
+    
     lastPrint = now;
   }
 
