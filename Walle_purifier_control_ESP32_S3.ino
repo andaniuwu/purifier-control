@@ -194,6 +194,7 @@ ADJUSTMENTS PER INSTALLATION:
 //   false = relay energizes when GPIO drives LOW  (active-LOW boards, less common).
 #define TOWER_RELAY_GREEN_PIN   16    // GPIO16 → relay K1 (green light)
 #define TOWER_RELAY_RED_PIN     17    // GPIO17 → relay K2 (red light)
+#define TOWER_RELAY_BLUE_PIN    15    // GPIO15 → relay K3 (blue light - emergency mode)
 #define TOWER_RELAY_ACTIVE_HIGH false // Active-LOW relay board (LOW energizes coil)
 
 // ---- I2C Bus – reserved for future OLED display and pressure sensor ----
@@ -210,10 +211,22 @@ ADJUSTMENTS PER INSTALLATION:
 //   The LWLP5000 chip uses I2C address 0x00 (confirmed in DFRobot official example).
 //   This is an unusually low address – do NOT confuse it with the I2C general-call
 //   address (also 0x00 in some specs).  The DFRobot_LWLP library handles it correctly.
-#define I2C_SDA_PIN          8     // GPIO8  – Wire SDA (OLED + pressure sensor)
-#define I2C_SCL_PIN          9     // GPIO9  – Wire SCL (OLED + pressure sensor)
+#define I2C_SDA_PIN          9     // GPIO9  – Wire SDA (OLED + pressure sensor)
+#define I2C_SCL_PIN          8     // GPIO8  – Wire SCL (OLED + pressure sensor)
 #define OLED_I2C_ADDR        0x3C  // SSD1306 7-bit address  (datasheet shows 0x78 = 8-bit)
 #define PRESSURE_I2C_ADDR    0x00  // SEN0343 LWLP5000 7-bit address (fixed, per DFRobot)
+#define PRESSURE_RANGE_MIN_PA       -500.0f
+#define PRESSURE_RANGE_MAX_PA        500.0f
+#define PRESSURE_INIT_DELAY_MS       35
+#define PRESSURE_FRAME_BYTES         7
+#define PRESSURE_FILTER_SAMPLES      10
+#define PRESSURE_READ_FAIL_LIMIT     5
+#define PRESSURE_RETRY_INIT_MS       1000UL
+#define OLED_UPDATE_INTERVAL_MS      200UL
+#define PRESSURE_USE_ABS_FOR_FILTER  true
+
+const float FILTER_DP_SOON_PA = 120.0f;         // Warning threshold: filter is getting obstructed
+const float FILTER_DP_MAINTENANCE_PA = 180.0f;  // Alarm threshold: maintenance required
 
 // ---- L298N H-Bridge Motor Driver ----
 // ENA and ENB: leave the JUMPER installed on the L298N board.
@@ -360,7 +373,7 @@ Adafruit_SSD1306 display(128, 64, &Wire, -1);
 const float ACS712_DC_OFFSET_CH1 = 2.514f;     // DC offset voltage Channel 1 (MEASURED)
 const float ACS712_DC_OFFSET_CH2 = 2.508f;     // DC offset voltage Channel 2 (MEASURED)
 //const float ACS712_SENSITIVITY_mVpA = 92.5f;   // Sensitivity in mV/A (185mV/A ÷ 2 from divisor)
-const float ACS712_SENSITIVITY_mVpA = 185.0f;   // Sensitivity in mV/A (185mV/A ÷ 2 from divisor)
+const float ACS712_SENSITIVITY_mVpA = 185.0f;   // Sensitivity in mV/A (185mV/A without voltage divisor)
 const float ACS712_SENSITIVITY_VpA = ACS712_SENSITIVITY_mVpA / 1000.0f;  // Convert to V/A
 const float ACS712_MAX_CURRENT_A = 5.0f;       // Maximum measurable current (5A)
 const float ACS712_BASELINE_CORRECTION_A = 0.000f;  // Zero-calibration baseline (no global current trim)
@@ -475,6 +488,27 @@ unsigned long voltageAvgWindowStartMs = 0;
 float voltageAvgAccumV = 0.0;
 uint16_t voltageAvgSampleCount = 0;
 
+// SEN0343 differential pressure readings
+float pressure_diff_pa = 0.0f;
+float pressure_temp_C = 0.0f;
+float pressure_diff_pa_filtered = 0.0f;
+bool pressureSensorReady = false;
+uint8_t pressureSensorStatus = 0;
+uint8_t pressureReadFailCount = 0;
+unsigned long lastPressureInitAttemptMs = 0;
+
+enum FilterMaintenanceState {
+  FILTER_STATE_OK = 0,
+  FILTER_STATE_SOON = 1,
+  FILTER_STATE_MAINTENANCE_REQUIRED = 2,
+  FILTER_STATE_SENSOR_ERROR = 3
+};
+
+FilterMaintenanceState filterState = FILTER_STATE_SENSOR_ERROR;
+float pressureFilterBuffer[PRESSURE_FILTER_SAMPLES] = {0.0f};
+uint8_t pressureFilterIndex = 0;
+bool pressureFilterPrimed = false;
+
 
 // ============================================================================
 // MEASUREMENT THRESHOLDS (Optional - for coordinator-side filtering)
@@ -506,7 +540,7 @@ float CURRENT_THRESHOLD_MAX = 1.2;   // Maximum acceptable current (Amperes)
 float AC_VOLTAGE_THRESHOLD = 100.0;  // Minimum acceptable voltage (Volts RMS)
 
 // Tower state thresholds
-const float TOWER_CURRENT_THRESHOLD_A = 0.001f;  // >0 mA – cualquier señal = OK (sensor dañado)
+const float TOWER_CURRENT_THRESHOLD_A = 0.050f;  // >50mA required for GREEN state
 const float TOWER_VOLTAGE_THRESHOLD_V = 100.0f;  // 100 V
 
 enum TowerState {
@@ -514,7 +548,8 @@ enum TowerState {
   TOWER_STATE_GREEN = 1
 };
 
-TowerState currentTowerState = TOWER_STATE_RED;
+TowerState currentTowerState = TOWER_STATE_GREEN;  // Start GREEN to avoid confusing users at boot
+bool isFirstBootCompleted = false;  // Track if first boot display is done
 
 // ============================================================================
 // LORA WATCHDOG CONFIGURATION
@@ -549,6 +584,97 @@ TowerState currentTowerState = TOWER_STATE_RED;
 
 unsigned long lastLoRaActivity = 0;     // Timestamp of last LoRa activity (millis)
 uint8_t loraResetCount = 0;             // Counter for LoRa reset events (diagnostic)
+
+float applyPressureMovingAverage(float newValue) {
+  if (!pressureFilterPrimed) {
+    for (uint8_t i = 0; i < PRESSURE_FILTER_SAMPLES; i++) {
+      pressureFilterBuffer[i] = newValue;
+    }
+    pressureFilterPrimed = true;
+  }
+
+  pressureFilterBuffer[pressureFilterIndex] = newValue;
+  pressureFilterIndex = (pressureFilterIndex + 1) % PRESSURE_FILTER_SAMPLES;
+
+  float sum = 0.0f;
+  for (uint8_t i = 0; i < PRESSURE_FILTER_SAMPLES; i++) {
+    sum += pressureFilterBuffer[i];
+  }
+  return sum / PRESSURE_FILTER_SAMPLES;
+}
+
+FilterMaintenanceState evaluateFilterState(float pressurePa) {
+  float pressureForDecision = PRESSURE_USE_ABS_FOR_FILTER ? fabsf(pressurePa) : pressurePa;
+
+  if (pressureForDecision >= FILTER_DP_MAINTENANCE_PA) {
+    return FILTER_STATE_MAINTENANCE_REQUIRED;
+  }
+  if (pressureForDecision >= FILTER_DP_SOON_PA) {
+    return FILTER_STATE_SOON;
+  }
+  return FILTER_STATE_OK;
+}
+
+const char* filterStateToText(FilterMaintenanceState state) {
+  switch (state) {
+    case FILTER_STATE_OK:
+      return "OK";
+    case FILTER_STATE_SOON:
+      return "PRONTO";
+    case FILTER_STATE_MAINTENANCE_REQUIRED:
+      return "MANTTO";
+    case FILTER_STATE_SENSOR_ERROR:
+    default:
+      return "SENSOR";
+  }
+}
+
+bool initPressureSensor() {
+  Wire.beginTransmission(PRESSURE_I2C_ADDR);
+  Wire.write(0xAA);  // Configuration register (vendor library behavior)
+  Wire.write(0x00);
+  Wire.write(0x80);
+  uint8_t result = Wire.endTransmission();
+  if (result != 0) {
+    return false;
+  }
+
+  delay(PRESSURE_INIT_DELAY_MS);  // Datasheet: wait >= 30 ms before reading
+  return true;
+}
+
+bool readPressureSensorSample(float &pressurePa, float &temperatureC, uint8_t &statusByte) {
+  // Sensor requires conversion command before each read cycle.
+  if (!initPressureSensor()) {
+    return false;
+  }
+
+  uint8_t bytesRead = Wire.requestFrom((uint8_t)PRESSURE_I2C_ADDR, (uint8_t)PRESSURE_FRAME_BYTES);
+  if (bytesRead != PRESSURE_FRAME_BYTES) {
+    while (Wire.available()) {
+      Wire.read();
+    }
+    return false;
+  }
+
+  statusByte = Wire.read();
+  uint8_t pH = Wire.read();
+  uint8_t pM = Wire.read();
+  (void)Wire.read();  // Low pressure byte is reserved by datasheet mapping
+  uint8_t tH = Wire.read();
+  uint8_t tM = Wire.read();
+  (void)Wire.read();  // Low temperature byte is reserved by datasheet mapping
+
+  uint16_t pressureCounts = (uint16_t)(((uint16_t)pH << 8) | pM);
+  pressureCounts = (uint16_t)(pressureCounts >> 2);  // Keep pressure bits [23:10]
+  uint16_t tempCounts = (uint16_t)(((uint16_t)tH << 8) | tM);
+
+  const float pressureSpan = PRESSURE_RANGE_MAX_PA - PRESSURE_RANGE_MIN_PA;
+  pressurePa = (pressureSpan / 16384.0f) * pressureCounts + PRESSURE_RANGE_MIN_PA;
+  temperatureC = ((125.0f / 65536.0f) * tempCounts) - 40.0f;
+
+  return true;
+}
 
 // ============================================================================
 // BITMAP – Purifier OK (Bimbo) 128x64
@@ -620,27 +746,136 @@ const unsigned char bmp_purifier_ok [] PROGMEM = {
   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
 };
 
+
+const unsigned char bmp_purifier_ERROR [] PROGMEM = {
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf1, 0xfc, 0x3f, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe3, 0xff, 0x8f, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe7, 0xff, 0xc7, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcf, 0xff, 0xf1, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9f, 0xff, 0xfc, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9f, 0xff, 0xfe, 0x3f, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xff, 0xff, 0x8f, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xff, 0xff, 0xc7, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xff, 0xff, 0xf0, 0x00, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xff, 0xff, 0xf8, 0x00, 0x1f, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xff, 0xff, 0xfe, 0x7f, 0x87, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xff, 0xff, 0xff, 0x8f, 0xf3, 0xff, 
+	0xff, 0x07, 0xff, 0xff, 0xe3, 0x80, 0x7f, 0xff, 0xff, 0x3f, 0xff, 0xff, 0xff, 0xff, 0xf9, 0xff, 
+	0xff, 0x01, 0xff, 0xff, 0xe3, 0x80, 0x7f, 0xff, 0xff, 0xbf, 0xff, 0xff, 0xff, 0xff, 0xfc, 0xff, 
+	0xff, 0x00, 0xff, 0xff, 0xff, 0x9f, 0xff, 0xff, 0xff, 0x9f, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x7f, 
+	0xff, 0x38, 0xce, 0x32, 0x23, 0x04, 0x78, 0x79, 0x1f, 0x9f, 0x80, 0x1f, 0xff, 0xff, 0xfe, 0x7f, 
+	0xff, 0x38, 0x8e, 0x30, 0x22, 0x04, 0x70, 0x38, 0x1f, 0xcf, 0xe7, 0xe1, 0xff, 0xff, 0xff, 0x7f, 
+	0xff, 0x30, 0x8e, 0x30, 0x63, 0x9c, 0x63, 0x18, 0x3f, 0xef, 0xef, 0xfe, 0x3f, 0xff, 0xff, 0x7f, 
+	0xff, 0x01, 0x8e, 0x31, 0xe3, 0x9c, 0x60, 0x18, 0xff, 0xe7, 0xef, 0x83, 0x8f, 0xff, 0xff, 0x7f, 
+	0xff, 0x03, 0x8e, 0x31, 0xe3, 0x9c, 0x60, 0x19, 0xff, 0xf3, 0xef, 0x91, 0xf1, 0xff, 0xff, 0x7f, 
+	0xff, 0x3f, 0x8e, 0x31, 0xe3, 0x9c, 0x63, 0xf9, 0xff, 0xf9, 0xef, 0x83, 0xfc, 0x39, 0xfe, 0x7f, 
+	0xff, 0x3f, 0x8e, 0x31, 0xe3, 0x9c, 0x63, 0xf9, 0xff, 0xfc, 0x6f, 0x81, 0xff, 0x83, 0xfe, 0x7f, 
+	0xff, 0x3f, 0xc0, 0x31, 0xe3, 0x9c, 0x60, 0x19, 0xff, 0xf8, 0x0f, 0x99, 0xff, 0xef, 0xfc, 0xff, 
+	0xff, 0x3f, 0xc0, 0x31, 0xe3, 0x9c, 0x70, 0x39, 0xff, 0xe3, 0xcf, 0x81, 0xff, 0xe8, 0x3c, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe7, 0xef, 0x83, 0xff, 0xe7, 0xc9, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcf, 0xef, 0xc3, 0xff, 0xcf, 0xe3, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xde, 0x18, 0x3c, 0x0f, 0xdf, 0xf3, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9d, 0xc7, 0xff, 0xf1, 0xbc, 0xfb, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9b, 0xdf, 0xff, 0xfe, 0x3b, 0x39, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9b, 0xbf, 0xff, 0xff, 0xb7, 0xb9, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9b, 0xbf, 0xff, 0xff, 0xf7, 0xfd, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9d, 0x3f, 0xff, 0xff, 0xf7, 0xdd, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcc, 0x7c, 0xff, 0x3f, 0xfb, 0xb9, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcf, 0x79, 0xff, 0x9f, 0xfb, 0xb9, 0xff, 
+	0xff, 0xf0, 0x38, 0x7e, 0x0f, 0xf8, 0x7e, 0x1f, 0xff, 0xe3, 0x7b, 0xff, 0xff, 0xf8, 0x7b, 0xff, 
+	0xff, 0xf0, 0x38, 0x0e, 0x03, 0xe0, 0x1c, 0x03, 0xff, 0xf0, 0x7f, 0xff, 0xff, 0xff, 0xf3, 0xff, 
+	0xff, 0xf0, 0x38, 0x0e, 0x01, 0xc0, 0x1c, 0x03, 0xff, 0xfe, 0x7c, 0xff, 0x1f, 0xf7, 0xe7, 0xff, 
+	0xff, 0xf3, 0xf9, 0xc6, 0x31, 0xc7, 0x8c, 0x71, 0xff, 0xff, 0x78, 0xff, 0x0f, 0xf8, 0x0f, 0xff, 
+	0xff, 0xf3, 0xf9, 0xc6, 0x31, 0x8f, 0x8c, 0x71, 0xff, 0xff, 0x70, 0x7e, 0x47, 0xfc, 0x3f, 0xff, 
+	0xff, 0xf0, 0x38, 0x0e, 0x01, 0x8f, 0x8c, 0x03, 0xff, 0xff, 0x70, 0x7e, 0x0f, 0xfc, 0xff, 0xff, 
+	0xff, 0xf0, 0x38, 0x0e, 0x03, 0x8f, 0x8c, 0x07, 0xff, 0xff, 0x70, 0x7e, 0x0f, 0xfe, 0xff, 0xff, 
+	0xff, 0xf3, 0xf8, 0x1e, 0x07, 0x8f, 0x8c, 0x07, 0xff, 0xff, 0x78, 0x4f, 0x0f, 0xfe, 0xff, 0xff, 
+	0xff, 0xf3, 0xf9, 0x8e, 0x23, 0x8f, 0x8c, 0x67, 0xff, 0xfe, 0x7c, 0x1f, 0x87, 0xfe, 0xff, 0xff, 
+	0xff, 0xf3, 0xf9, 0x8e, 0x31, 0xc7, 0x0c, 0x63, 0xff, 0xfe, 0x7e, 0x4f, 0xe7, 0xfe, 0xff, 0xff, 
+	0xff, 0xf0, 0x39, 0xc6, 0x31, 0xc0, 0x1c, 0x71, 0xff, 0xfe, 0xfe, 0x0f, 0xdb, 0xfe, 0xff, 0xff, 
+	0xff, 0xf0, 0x39, 0xe2, 0x38, 0xf0, 0x3c, 0x70, 0xff, 0xfe, 0xff, 0x1f, 0xdb, 0xfe, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xbf, 0xe7, 0xfc, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x7f, 0xbf, 0xff, 0xfc, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xc7, 0xff, 0xf9, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xb9, 0xff, 0xf9, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9f, 0xff, 0xff, 0xf3, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcf, 0xff, 0xff, 0xc7, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0x8f, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf8, 0xff, 0xfc, 0x3f, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x3f, 0xc0, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0x0f, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+};
+
+
 // ============================================================================
 // OLED DISPLAY FUNCTION
 // ============================================================================
 /*
  * Updates the OLED screen based on the current tower state:
  *   GREEN → bitmap Bimbo (purifier OK)
- *   RED   → "PURIFIER" / "ERROR" (texto grande)
+ *   RED   → bitmap ERROR (corriente < 50mA en al menos un sensor)
  */
 void updateOLED() {
   display.clearDisplay();
 
-  if (currentTowerState == TOWER_STATE_GREEN) {
-    display.drawBitmap(0, 0, bmp_purifier_ok, 128, 64, SSD1306_WHITE);
-  } else {
-    display.setTextColor(SSD1306_WHITE);
+  if (!isFirstBootCompleted) {
+    // Show "PURIFIER MOLDEX" text only on first boot (GREEN state)
     display.setTextSize(2);
-    display.setCursor(16, 8);
-    display.print("PURIFIER");
-    display.setTextSize(3);
-    display.setCursor(19, 36);
-    display.print("ERROR");
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(15, 20);
+    display.println("PURIFIER");
+    
+    display.setTextSize(1);
+    display.setCursor(40, 45);
+    display.println("MOLDEX");
+    
+    isFirstBootCompleted = true;  // Mark boot as complete
+  } else {
+    // After first boot, use bitmaps
+    if (currentTowerState == TOWER_STATE_GREEN) {
+      // Show OK bitmap when both sensors detect adequate current (>= 50mA each)
+      display.drawBitmap(0, 0, bmp_purifier_ok, 128, 64, SSD1306_WHITE);
+    } else {
+      // Show ERROR bitmap when in error state
+      display.drawBitmap(0, 0, bmp_purifier_ERROR, 128, 64, SSD1306_WHITE);
+    }
+
+    // Overlay filter status on top bar
+    display.fillRect(0, 0, 128, 10, SSD1306_BLACK);
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 1);
+    display.print("F:");
+    display.print(filterStateToText(filterState));
+
+    display.setCursor(60, 1);
+    if (pressureSensorReady) {
+      int dpShownPa = (int)roundf(pressure_diff_pa_filtered);
+      display.print("dP:");
+      display.print(dpShownPa);
+      display.print("Pa");
+
+      display.fillRect(0, 54, 128, 10, SSD1306_BLACK);
+      display.setCursor(0, 55);
+      display.print("dPi:");
+      display.print((int)roundf(pressure_diff_pa));
+      display.print(" T:");
+      display.print(pressure_temp_C, 1);
+      display.print("C");
+    } else {
+      display.print("dP:ERR");
+      display.fillRect(0, 54, 128, 10, SSD1306_BLACK);
+      display.setCursor(0, 55);
+      display.print("Check I2C/addr 0x00");
+    }
   }
 
   display.display();
@@ -651,22 +886,81 @@ void updateOLED() {
 // ============================================================================
 
 uint16_t seq = 0;             // Response sequence counter (incremented each reply)
+unsigned long lastSirenaBlink = 0;  // Timestamp for sirena blink effect
+uint8_t sirenaCyclePhase = 0;  // Sirena pattern phase (0-3): ON 100ms, OFF 100ms, ON 100ms, OFF 400ms
+
+void updateTowerSirena() {
+  // Only run sirena when in RED state
+  if (currentTowerState == TOWER_STATE_RED) {
+    const int relayOnLevel = TOWER_RELAY_ACTIVE_HIGH ? HIGH : LOW;
+    const int relayOffLevel = TOWER_RELAY_ACTIVE_HIGH ? LOW : HIGH;
+    
+    unsigned long now = millis();
+    unsigned long timeSinceBlink = now - lastSirenaBlink;
+    
+    // Pattern: Red ON 100ms, OFF 100ms, ON 100ms, OFF 400ms (total 700ms cycle)
+    switch(sirenaCyclePhase) {
+      case 0:  // Red ON for 100ms
+        if (timeSinceBlink < 100) {
+          digitalWrite(TOWER_RELAY_BLUE_PIN, relayOffLevel);
+          digitalWrite(TOWER_RELAY_RED_PIN, relayOnLevel);
+        } else {
+          sirenaCyclePhase = 1;
+          lastSirenaBlink = now;
+        }
+        break;
+        
+      case 1:  // Red OFF for 100ms
+        if (timeSinceBlink < 100) {
+          digitalWrite(TOWER_RELAY_RED_PIN, relayOffLevel);
+        } else {
+          sirenaCyclePhase = 2;
+          lastSirenaBlink = now;
+        }
+        break;
+        
+      case 2:  // Red ON for 100ms
+        if (timeSinceBlink < 100) {
+          digitalWrite(TOWER_RELAY_RED_PIN, relayOnLevel);
+        } else {
+          sirenaCyclePhase = 3;
+          lastSirenaBlink = now;
+        }
+        break;
+        
+      case 3:  // Red OFF for 400ms
+        if (timeSinceBlink < 400) {
+          digitalWrite(TOWER_RELAY_RED_PIN, relayOffLevel);
+        } else {
+          sirenaCyclePhase = 0;  // Restart cycle
+          lastSirenaBlink = now;
+        }
+        break;
+    }
+  }
+}
 
 void setTowerRelayState(TowerState state) {
   const int relayOnLevel = TOWER_RELAY_ACTIVE_HIGH ? HIGH : LOW;
   const int relayOffLevel = TOWER_RELAY_ACTIVE_HIGH ? LOW : HIGH;
 
   if (state == TOWER_STATE_GREEN) {
+    // GREEN state: blue + green ON (makes cyan), red OFF
     digitalWrite(TOWER_RELAY_GREEN_PIN, relayOnLevel);
+    digitalWrite(TOWER_RELAY_BLUE_PIN, relayOnLevel);
     digitalWrite(TOWER_RELAY_RED_PIN, relayOffLevel);
   } else {
+    // RED state: reset sirena cycle and start pattern
+    sirenaCyclePhase = 0;
+    lastSirenaBlink = millis();
     digitalWrite(TOWER_RELAY_GREEN_PIN, relayOffLevel);
-    digitalWrite(TOWER_RELAY_RED_PIN, relayOnLevel);
+    digitalWrite(TOWER_RELAY_BLUE_PIN, relayOffLevel);  // Ensure blue is OFF
   }
 }
 
 bool areActiveCurrentsAboveTowerThreshold() {
-  // Check both sensors 1 and 2 (sensor 2 is renamed from sensor 3)
+  // GREEN only when BOTH sensors >= 50mA
+  // RED if AT LEAST ONE sensor < 50mA (error condition)
   return (current_sensor1_A >= TOWER_CURRENT_THRESHOLD_A) &&
          (current_sensor2_A >= TOWER_CURRENT_THRESHOLD_A);
 }
@@ -683,6 +977,7 @@ void setup() {
   // Initialize tower relays (default to RED on boot as fail-safe)
   pinMode(TOWER_RELAY_GREEN_PIN, OUTPUT);
   pinMode(TOWER_RELAY_RED_PIN, OUTPUT);
+  pinMode(TOWER_RELAY_BLUE_PIN, OUTPUT);
   setTowerRelayState(TOWER_STATE_RED);
 
   // L298N motor driver – pines reservados, sin activación por ahora
@@ -701,7 +996,7 @@ void setup() {
 
   // Initialize I2C bus and OLED display
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  Wire.setClock(10000);  // 10 kHz – slower speed to improve EMI robustness
+  Wire.setClock(100000);  // 100 kHz standard I2C for better device compatibility
   if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
     Serial.println("WARNING: OLED SSD1306 not found – display disabled");
   } else {
@@ -728,6 +1023,16 @@ void setup() {
   //   - Our system must run autonomously without PC connection
   //   - We use delay(500) instead to give Serial time to stabilize if available
   delay(500);
+
+  pressureSensorReady = initPressureSensor();
+  lastPressureInitAttemptMs = millis();
+  if (pressureSensorReady) {
+    filterState = FILTER_STATE_OK;
+    Serial.println("\xE2\x9C\x93 SEN0343 pressure sensor initialized");
+  } else {
+    filterState = FILTER_STATE_SENSOR_ERROR;
+    Serial.println("WARNING: SEN0343 pressure sensor not detected or init failed");
+  }
 
   // Calibrate ADC for accurate millivolt readings
   analogReadResolution(12);
@@ -1427,6 +1732,38 @@ void loop() {
   
   AC_voltage_V = readRMS_and_convertToVoltage(AC_POWER_PIN);
   checkLoRaPackets();
+
+  float pressurePaSample = 0.0f;
+  float pressureTempSampleC = 0.0f;
+  uint8_t pressureStatusSample = 0;
+  if (readPressureSensorSample(pressurePaSample, pressureTempSampleC, pressureStatusSample)) {
+    pressureReadFailCount = 0;
+    pressureSensorReady = true;
+    pressureSensorStatus = pressureStatusSample;
+    pressure_diff_pa = pressurePaSample;
+    pressure_temp_C = pressureTempSampleC;
+    pressure_diff_pa_filtered = applyPressureMovingAverage(pressure_diff_pa);
+    filterState = evaluateFilterState(pressure_diff_pa_filtered);
+  } else {
+    if (pressureReadFailCount < 255) {
+      pressureReadFailCount++;
+    }
+    if (pressureReadFailCount >= PRESSURE_READ_FAIL_LIMIT) {
+      pressureSensorReady = false;
+      filterState = FILTER_STATE_SENSOR_ERROR;
+
+      unsigned long nowMs = millis();
+      if (nowMs - lastPressureInitAttemptMs >= PRESSURE_RETRY_INIT_MS) {
+        lastPressureInitAttemptMs = nowMs;
+        if (initPressureSensor()) {
+          pressureReadFailCount = 0;
+          pressureSensorReady = true;
+          Serial.println("[FILTER] SEN0343 recovered after re-init");
+        }
+      }
+    }
+  }
+  checkLoRaPackets();
   
   // SIMULATION MODE: Fixed 400mA on all channels
   if (SIMULATE_MODE) {
@@ -1471,6 +1808,7 @@ void loop() {
   if (requestedTowerState != currentTowerState) {
     currentTowerState = requestedTowerState;
     setTowerRelayState(currentTowerState);
+    updateOLED();  // Update display immediately on state change
 
     Serial.printf("[TOWER] State=%s | V=%.1fV | I1=%.0fmA I2=%.0fmA\n",
       (currentTowerState == TOWER_STATE_GREEN) ? "GREEN" : "RED",
@@ -1479,9 +1817,12 @@ void loop() {
       current_sensor2_A * 1000.0f);
   }
   
+  // Update sirena continuously (only active in RED state)
+  updateTowerSirena();
+  
   // Update OLED display once per second
   static unsigned long lastOledUpdate = 0;
-  if (now - lastOledUpdate >= 1000) {
+  if (now - lastOledUpdate >= OLED_UPDATE_INTERVAL_MS) {
     updateOLED();
     lastOledUpdate = now;
   }
@@ -1501,6 +1842,17 @@ void loop() {
       current_sensor1_A * 1000.0f,
       current_sensor2_A * 1000.0f,
       delta_s1_s2_A * 1000.0f);
+
+    if (pressureSensorReady) {
+      Serial.printf("[FILTER] dP=%.1fPa dP_f=%.1fPa T=%.1fC State=%s Status=0x%02X\n",
+        pressure_diff_pa,
+        pressure_diff_pa_filtered,
+        pressure_temp_C,
+        filterStateToText(filterState),
+        pressureSensorStatus);
+    } else {
+      Serial.printf("[FILTER] SENSOR ERROR (read fails=%u)\n", pressureReadFailCount);
+    }
     
     // Detailed debug output (CURR1)
     float vpp_mV = debug_max_mV - debug_min_mV;
